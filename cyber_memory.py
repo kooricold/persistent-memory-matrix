@@ -9,7 +9,7 @@ TOOL_META = {
         "update() edits in place without touching edges. query() uses hybrid scoring (text + importance)."
     ),
     'enabled': True,
-    'version': '6.2.2',
+    'version': '6.3.0',
     'author': 'user',
     'created_at': '2026-06-29T00:00:00.000000'
 }
@@ -41,7 +41,7 @@ def cyber_memory(
     content_offset: int = 0,
 ) -> dict:
     """
-    Self-driving graph memory for LLM agents. v6.2.2
+    Self-driving graph memory for LLM agents. v6.3.0
 
     THREE-LAYER NODE MODEL:
     ┌──────────────────────────────────────────────────────────────────────┐
@@ -80,7 +80,7 @@ def cyber_memory(
         content_offset: expand -- starting char for paginated content (default 0).
 
     Actions:
-        save | update | merge | split | query | relate | expand | find_similar | list | stats | delete | profile_update | profile_get
+        save | update | merge | split | query | relate | unrelate | expand | find_similar | list | stats | delete | profile_update | profile_get
 
     Edge label suggestions:
         sub-feature-of, built-with, owned-by, depends-on, member-of,
@@ -97,6 +97,25 @@ def cyber_memory(
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     MEMORIES_FILE = MEMORY_DIR / "memories.json"
     MODEL_CACHE   = MEMORY_DIR / "model_cache"
+
+    def _find_profile_file():
+        """Return the file holding the [PROFILE_START]..[PROFILE_END] block.
+        Prefers the dedicated self-contained store, then any legacy agent JSON
+        that already carries the markers. Returns None if nothing exists yet."""
+        _PS = "[PROFILE_START]"
+        store = MEMORY_DIR / "profile_store.json"
+        if store.exists():
+            return store
+        for root in (Path.home() / ".code_puppy" / "agents", Path.home() / ".code_puppy"):
+            if not root.exists():
+                continue
+            for f in root.rglob("*.json"):
+                try:
+                    if _PS in f.read_text(encoding="utf-8"):
+                        return f
+                except Exception:
+                    continue
+        return None
 
     DEDUP_THRESHOLD    = 0.87   # above this → duplicate_detected
     AUTOLINK_THRESHOLD = 0.62   # above this → auto-relate on save
@@ -272,6 +291,13 @@ def cyber_memory(
                     r["target_id"] = new_node["id"]
                     r["preview"]   = get_summary(new_node)[:80]
 
+    # ── Search text helper ──────────────────────────────────────────────
+
+    def searchable_text(n):
+        """Summary + tags, so TF-IDF can match on both."""
+        tags = " ".join(t.replace("-", " ") for t in n.get("tags", []))
+        return f"{get_summary(n)} {tags}".strip()
+
     # ── Auto-link on save ───────────────────────────────────────────────
 
     def _auto_relate(new_node):
@@ -279,8 +305,8 @@ def cyber_memory(
         others = [n for n in nodes if n["id"] != new_node["id"]]
         if not others:
             return []
-        corpus = [get_summary(n) for n in others]
-        sims, _ = get_similarities(get_summary(new_node), corpus)
+        corpus = [searchable_text(n) for n in others]
+        sims, _ = get_similarities(searchable_text(new_node), corpus)
         scored  = sorted(zip(sims, others), key=lambda x: x[0], reverse=True)
         linked  = []
         for sim, n in scored[:AUTOLINK_MAX * 2]:
@@ -301,7 +327,7 @@ def cyber_memory(
         pool = [n for n in nodes if n["id"] != exclude_id] if exclude_id else nodes
         if not pool:
             return None, 0.0
-        corpus = [get_summary(n) for n in pool]
+        corpus = [searchable_text(n) for n in pool]
         sims, _ = get_similarities(candidate_summary, corpus)
         if not sims:
             return None, 0.0
@@ -561,7 +587,7 @@ def cyber_memory(
         if not pool:
             return {"results": [], "total_nodes": len(nodes), "mode": "empty"}
 
-        corpus = [get_summary(n) for n in pool]
+        corpus = [searchable_text(n) for n in pool]
         sims, mode = get_similarities(search_text, corpus)
 
         max_importance = max((n.get("importance", 1) for n in pool), default=1)
@@ -609,6 +635,42 @@ def cyber_memory(
             "edge":      f"{source_id} --[{label or 'related'}]--> {target_id}",
             "src_edges": len(src["relations"]),
             "tgt_edges": len(tgt["relations"]),
+        }
+
+    # ═══════════════════════════════════════════════════════
+    # UNRELATE -- surgically remove a single edge between two nodes.
+    # Both directions are stripped; both nodes survive. This closes the
+    # "obsolete relations can't be forgotten" gap: relate() adds an edge,
+    # unrelate() removes exactly one without nuking a whole node.
+    # ═══════════════════════════════════════════════════════
+    elif action == "unrelate":
+        if not source_id or not target_id:
+            return {"success": False, "error": "source_id and target_id required"}
+        src = get_node(source_id)
+        tgt = get_node(target_id)
+        if not src:
+            return {"success": False, "error": f"source_id '{source_id}' not found"}
+        if not tgt:
+            return {"success": False, "error": f"target_id '{target_id}' not found"}
+
+        before = len(src.get("relations", [])) + len(tgt.get("relations", []))
+        src["relations"] = [r for r in src.get("relations", []) if r["target_id"] != tgt["id"]]
+        tgt["relations"] = [r for r in tgt.get("relations", []) if r["target_id"] != src["id"]]
+        removed = before - (len(src["relations"]) + len(tgt["relations"]))
+
+        if removed == 0:
+            return {
+                "success": False,
+                "error":   f"No edge exists between '{source_id}' and '{target_id}'",
+            }
+
+        persist()
+        return {
+            "success":       True,
+            "unrelated":     f"{source_id} -x- {target_id}",
+            "edges_removed": removed,
+            "src_edges":     len(src["relations"]),
+            "tgt_edges":     len(tgt["relations"]),
         }
 
     # ═══════════════════════════════════════════════════════
@@ -710,9 +772,9 @@ def cyber_memory(
                 "hint": "All nodes are already directly linked to this one. Graph is fully connected from this anchor.",
             }
 
-        # Use summary + first 400 chars of content for richer matching
-        anchor_text = get_summary(anchor) + " " + get_content(anchor)[:400]
-        corpus = [get_summary(n) for n in pool]
+        # Use summary + tags + first 400 chars of content for richer matching
+        anchor_text = searchable_text(anchor) + " " + get_content(anchor)[:400]
+        corpus = [searchable_text(n) for n in pool]
         sims, mode = get_similarities(anchor_text, corpus)
 
         FIND_SIM_THRESHOLD = 0.40   # lower than autolink — this is discovery, not certainty
@@ -838,30 +900,23 @@ def cyber_memory(
         PROFILE_END   = "[PROFILE_END]"
         PROFILE_CAP   = 12
 
-        # Find the agent JSON that contains the profile markers
-        agent_file = None
-        search_roots = [
-            Path.home() / ".code_puppy" / "agents",
-            Path.home() / ".code_puppy",
-        ]
-        for root in search_roots:
-            if not root.exists():
-                continue
-            for f in root.rglob("*.json"):
-                try:
-                    if PROFILE_START in f.read_text(encoding="utf-8"):
-                        agent_file = f
-                        break
-                except Exception:
-                    continue
-            if agent_file:
-                break
-
+        # Locate where the profile lives. Prefer the dedicated, self-contained
+        # store so the profile tier works for ANY agent type (JSON, Python,
+        # plugin-injected) without an agent JSON to patch. Fall back to a legacy
+        # agent JSON that already carries the markers; if nothing exists at all,
+        # create the dedicated store fresh so this call always succeeds.
+        agent_file = _find_profile_file()
         if not agent_file:
-            return {
-                "success": False,
-                "error": "No agent JSON with profile markers found. Run install.py first.",
-            }
+            store = MEMORY_DIR / "profile_store.json"
+            MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+            store.write_text(
+                json.dumps(
+                    {"system_prompt": [f"## USER PROFILE {PROFILE_START}", "  (empty)", PROFILE_END]},
+                    indent=2, ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            agent_file = store
 
         try:
             with open(agent_file, "r", encoding="utf-8") as f:
@@ -946,26 +1001,16 @@ def cyber_memory(
         PROFILE_START = "[PROFILE_START]"
         PROFILE_END   = "[PROFILE_END]"
 
-        agent_file = None
-        search_roots = [
-            Path.home() / ".code_puppy" / "agents",
-            Path.home() / ".code_puppy",
-        ]
-        for root in search_roots:
-            if not root.exists():
-                continue
-            for f in root.rglob("*.json"):
-                try:
-                    if PROFILE_START in f.read_text(encoding="utf-8"):
-                        agent_file = f
-                        break
-                except Exception:
-                    continue
-            if agent_file:
-                break
-
+        agent_file = _find_profile_file()
         if not agent_file:
-            return {"success": False, "error": "No agent JSON with profile markers found."}
+            return {
+                "success":    True,
+                "profile":    {},
+                "raw_lines":  [],
+                "item_count": 0,
+                "cap":        12,
+                "note":       "No profile store yet; it is created on first profile_update.",
+            }
 
         try:
             with open(agent_file, "r", encoding="utf-8") as f:
@@ -1001,7 +1046,7 @@ def cyber_memory(
             "error":   f"Unknown action '{action}'",
             "valid":   [
                 "save", "update", "merge", "split", "query", "relate",
-                "expand", "find_similar", "list", "stats", "delete",
+                "unrelate", "expand", "find_similar", "list", "stats", "delete",
                 "profile_update", "profile_get",
             ],
         }

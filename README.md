@@ -75,31 +75,45 @@ cd persistent-memory-matrix
 python install.py
 ```
 
-The installer will:
+The installer is seamless and non-interactive. It will:
 
-1. Copy `cyber_memory.py` into your Universal Constructor plugin folder
-   (`~/.code_puppy/plugins/universal_constructor/`)
-2. List your available agent JSON files and let you choose which to patch
-3. Inject the full memory protocol into the selected agent's `system_prompt`
-4. Back up the original agent file before modifying it
+1. Copy `cyber_memory.py` (the engine) into
+   `~/.code_puppy/plugins/universal_constructor/`
+2. Install two companion plugins into `~/.code_puppy/plugins/`:
+   - **`cyber_memory_prompt`** — injects the memory protocol + live Tier 1
+     profile into every agent's system prompt via a `load_prompt` callback.
+     Works for JSON, Python, and plugin-injected agents alike — no per-agent
+     patching required.
+   - **`cyber_memory_tool`** — registers `cyber_memory` as a first-class tool
+     so agents can call it directly (no sub-agent hop).
+3. Create the self-contained Tier 1 profile store at
+   `~/.code_puppy/cyber_memory/profile_store.json` (if it doesn't exist).
 
 Then restart your agent. The memory graph is live on next session start.
 
 ### Flags
 
 ```
-python install.py                   # fully interactive
-python install.py --dry-run         # preview all changes, write nothing
-python install.py --agent PATH      # patch a specific agent file directly
-python install.py --skip-agent      # install plugin only, don't patch any agent
+python install.py                      # seamless: engine + plugins + profile store
+python install.py --dry-run            # preview all changes, write nothing
+python install.py --patch-agent PATH   # ALSO bake the protocol into a JSON agent (legacy)
 ```
+
+> The old JSON-patching flow is now **optional**. Because the prompt plugin
+> injects the protocol for every agent, patching an agent JSON on top would
+> inject it twice. Only use `--patch-agent` on setups that can't load the
+> prompt plugin.
 
 ### Manual install (no script)
 
 1. Copy `cyber_memory.py` to `~/.code_puppy/plugins/universal_constructor/`
-2. Add the contents of the `MEMORY_PROTOCOL_LINES` list in `install.py` into your
-   agent's `system_prompt` array
+2. Copy the `plugins/cyber_memory_prompt/` and `plugins/cyber_memory_tool/`
+   folders into `~/.code_puppy/plugins/`
 3. Restart your agent
+
+(Legacy alternative to step 2: instead of the prompt plugin, add the contents of
+the `MEMORY_PROTOCOL_LINES` list in `install.py` into your agent's
+`system_prompt` array. Don't do both — that injects the protocol twice.)
 
 ---
 
@@ -110,10 +124,23 @@ python install.py --skip-agent      # install plugin only, don't patch any agent
 | `save`   | `content`, `importance`    | Store a new node                                       | low    |
 | `query`  | `content`                  | TF-IDF search, returns node summaries + edge previews  | low    |
 | `relate` | `source_id`, `target_id`, `label` | Link two nodes bidirectionally                | low    |
+| `unrelate` | `source_id`, `target_id` | Remove ONE edge (both directions); both nodes survive | low    |
 | `expand` | `memory_id`                | Load root + N hops of neighbors (default hops=1)       | medium |
 | `list`   | --                         | All nodes sorted by importance                         | low    |
 | `stats`  | --                         | Graph overview (nodes, edges, mode)                    | low    |
 | `delete` | `memory_id`                | Remove node + clean all dangling edges                 | low    |
+
+### Forgetting things
+
+Forgetting is a first-class operation, not an afterthought:
+
+- **`delete`** removes a node and cascades away every edge pointing at it — no
+  orphaned relations left behind.
+- **`unrelate`** surgically removes a *single* obsolete edge between two nodes
+  while both nodes survive. This is the counterpart to `relate`: relationships
+  can become stale, and you can now forget them without nuking a whole node.
+- **`update`** (overwrite mode) replaces stale content; **`merge`** consolidates
+  duplicates; **`split`** cleaves an overloaded node.
 
 All calls go through the Universal Constructor:
 
@@ -279,9 +306,32 @@ python install.py --skip-agent
 
 ---
 
+## Tier 1 Profile (self-contained)
+
+Broad, universal preferences (e.g. "always dark mode", "never Flask") live in a
+tiny always-present profile block rather than the graph. It is stored in a
+self-contained file:
+
+```
+~/.code_puppy/cyber_memory/profile_store.json
+```
+
+- `profile_update` writes a `key: value` pref (cap 12; oldest drops when full).
+- `profile_get` reads the current block.
+- The `cyber_memory_prompt` plugin renders this block live into the system
+  prompt, so Tier 1 is always present at zero query cost.
+
+The profile tier works for **any** agent type. If a legacy agent JSON with
+`[PROFILE_START]`/`[PROFILE_END]` markers exists, it is used; otherwise the
+dedicated store is created automatically on first `profile_update`.
+
+---
+
 ## Contributing
 
-The entire system is one Python file (`cyber_memory.py`) and one installer
-(`install.py`). Both are self-contained and dependency-light by design.
+The system is one engine file (`cyber_memory.py`), one installer (`install.py`),
+and two small companion plugins under `plugins/`. All are self-contained and
+dependency-light by design. Regression tests live in `test_unrelate.py`
+(`python test_unrelate.py` — runs in a temp sandbox, no real graph touched).
 
 Pull requests welcome. Keep it dependency-light.

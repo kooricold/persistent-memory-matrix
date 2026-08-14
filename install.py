@@ -22,10 +22,10 @@ from pathlib import Path
 # ─────────────────────────────────────────────────────────────────────────────
 # Memory protocol lines — injected verbatim into system_prompt arrays
 # ─────────────────────────────────────────────────────────────────────────────
-MEMORY_PROTOCOL_LINES = [  # v6.2.2
+MEMORY_PROTOCOL_LINES = [  # v6.3.0
     "## MEMORY PROTOCOL (Persistent Context Layer):",
     "",
-    "Persistent graph memory via cyber_memory v6.2.2. Three tiers:",
+    "Persistent graph memory via cyber_memory v6.3.0. Three tiers:",
     "",
     "  TIER 1 - PROFILE (zero cost, always present):",
     "    Broad universal prefs baked into this prompt. Updated via profile_update(). Cap: 12 items.",
@@ -260,98 +260,133 @@ def patch_agent(agent_path: Path, dry_run: bool = False) -> bool:
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _force_utf8():
+    """Best-effort: make stdout UTF-8 so output never crashes on legacy
+    Windows codepages (cp1252). Silently ignored where unsupported."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+
+def install_extra_plugins(code_puppy_dir, dry_run=False):
+    """Copy the cyber_memory_prompt + cyber_memory_tool plugins.
+
+    These make the install seamless for EVERY agent type: the prompt plugin
+    injects the memory protocol (and the live Tier 1 profile) via a load_prompt
+    callback, and the tool plugin registers cyber_memory as a first-class tool.
+    No per-agent JSON patching required.
+    """
+    src_root = Path(__file__).parent / "plugins"
+    installed = []
+    for name in ("cyber_memory_prompt", "cyber_memory_tool"):
+        src = src_root / name
+        if not src.exists():
+            continue
+        dest = code_puppy_dir / "plugins" / name
+        if dry_run:
+            print(f"  [DRY RUN] Would install plugin: {name} -> {dest}")
+            installed.append(name)
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        for f in src.glob("*.py"):
+            shutil.copy2(f, dest / f.name)
+        pyc = dest / "__pycache__"
+        if pyc.exists():
+            for p in pyc.glob("*.pyc"):
+                p.unlink()
+        installed.append(name)
+        print(f"  Installed plugin: {name}")
+    return installed
+
+
+def ensure_profile_store(code_puppy_dir, dry_run=False):
+    """Create the self-contained Tier 1 profile store if absent. This is what
+    lets profile_update/profile_get work without any agent JSON to patch."""
+    store = code_puppy_dir / "cyber_memory" / "profile_store.json"
+    if store.exists():
+        print(f"  Profile store already present: {store}")
+        return store
+    if dry_run:
+        print(f"  [DRY RUN] Would create profile store: {store}")
+        return store
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {"system_prompt": ["## USER PROFILE [PROFILE_START]", "  (empty)", "[PROFILE_END]"]},
+            indent=2, ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(f"  Created profile store: {store}")
+    return store
+
+
 def main():
+    _force_utf8()
     parser = argparse.ArgumentParser(
-        description="Install cyber_memory into your agent",
+        description="Install cyber_memory (engine + plugins) into Code Puppy",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python install.py                   # fully interactive
-  python install.py --dry-run         # preview all changes, write nothing
-  python install.py --agent my.json   # patch a specific agent file
-  python install.py --skip-agent      # install plugin only
+  python install.py                    # seamless: engine + plugins + profile store
+  python install.py --dry-run          # preview all changes, write nothing
+  python install.py --patch-agent a.json  # ALSO bake protocol into a JSON agent (legacy)
         """,
     )
-    parser.add_argument("--dry-run",    action="store_true", help="Preview changes without writing")
-    parser.add_argument("--agent",      metavar="PATH",      help="Path to a specific agent JSON to patch")
-    parser.add_argument("--skip-agent", action="store_true", help="Install plugin only, skip agent patching")
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing")
+    parser.add_argument("--patch-agent", metavar="PATH", dest="patch_agent",
+                        help="ALSO patch a specific agent JSON's system_prompt. Not needed when "
+                             "the prompt plugin is installed (it would double-inject).")
+    # Backwards-compatible alias for the old flag name.
+    parser.add_argument("--agent", dest="patch_agent", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    print("\n╔══════════════════════════════════════════════╗")
-    print("   cyber_memory installer  v6.2.2            ")
-    print("╚══════════════════════════════════════════════╝\n")
+    print("\n=== cyber_memory installer  v6.3.0 ===\n")
 
     # 1. Locate Code Puppy
     try:
         cp_dir = find_code_puppy_dir()
     except FileNotFoundError as e:
-        print(f" {e}")
+        print(f"  {e}")
         sys.exit(1)
+    print(f"  Code Puppy dir: {cp_dir}")
 
-    print(f"  Agent dir: {cp_dir}")
-
-    # 2. Install plugin
-    print("\n── Step 1: Install plugin ──────────────────────")
+    # 2. Install the engine
+    print("\n-- Step 1: Install engine (cyber_memory.py) --")
     try:
         dest = install_plugin(cp_dir, dry_run=args.dry_run)
         if not args.dry_run:
-            print(f"    Plugin installed to:\n     {dest}")
+            print(f"  Engine installed to: {dest}")
     except Exception as e:
-        print(f"    {e}")
+        print(f"  ERROR: {e}")
         sys.exit(1)
 
-    if args.skip_agent:
-        print("\n  Skipping agent patching (--skip-agent).")
-        print("\n Done. Restart your agent to activate cyber_memory.\n")
-        return
+    # 3. Install the companion plugins (seamless, works for all agent types)
+    print("\n-- Step 2: Install companion plugins --")
+    install_extra_plugins(cp_dir, dry_run=args.dry_run)
 
-    # 3. Select agent(s) to patch
-    print("\n── Step 2: Patch agent system prompt ───────────")
+    # 4. Ensure the self-contained profile store exists
+    print("\n-- Step 3: Ensure Tier 1 profile store --")
+    ensure_profile_store(cp_dir, dry_run=args.dry_run)
 
-    if args.agent:
-        agent_paths = [Path(args.agent).expanduser().resolve()]
-    else:
-        available = find_agent_jsons(cp_dir)
-        if not available:
-            print("  No agent JSON files found in ~/.code_puppy/agents/. Use --agent PATH to specify one.")
-            print("  Use --agent PATH to specify one manually.")
-            print("\n Plugin installed. Agent patching skipped.\n")
-            return
+    # 5. Optional legacy: bake the protocol into a specific JSON agent
+    if args.patch_agent:
+        print("\n-- Step 4 (optional): Patch agent JSON --")
+        print("  NOTE: the prompt plugin already injects the protocol for every agent.")
+        print("        Only use --patch-agent on setups without the prompt plugin, or you")
+        print("        will get the protocol twice.")
+        patch_agent(Path(args.patch_agent).expanduser().resolve(), dry_run=args.dry_run)
 
-        print("  Found agent files:")
-        for i, p in enumerate(available):
-            print(f"    [{i}] {p.name}")
-        print(f"    [a] All agents")
-        print(f"    [s] Skip")
-
-        choice = input("\n  Which agent(s) to patch? [0/1/.../a/s]: ").strip().lower()
-
-        if choice == "s":
-            print("\n  Skipping agent patching.")
-            print("\n Plugin installed. Restart your agent to activate.\n")
-            return
-        elif choice == "a":
-            agent_paths = available
-        elif choice.isdigit() and int(choice) < len(available):
-            agent_paths = [available[int(choice)]]
-        else:
-            print("  Invalid choice. Skipping agent patching.")
-            print("\n Plugin installed. Restart your agent to activate.\n")
-            return
-
-    print()
-    for agent_path in agent_paths:
-        patch_agent(agent_path, dry_run=args.dry_run)
-
-    # 4. Done
+    # 6. Done
     print()
     if args.dry_run:
-        print(" Dry run complete. No files were written.")
+        print("Dry run complete. No files were written.")
         print("  Run without --dry-run to apply changes.\n")
     else:
-        print(" Done.")
-        print("  → Restart your agent to activate cyber_memory.")
-        print("  → On first message, the agent will fire its session-start memory queries.\n")
+        print("Done.")
+        print("  - Restart your agent to activate cyber_memory.")
+        print("  - On first message, the agent fires its session-start memory queries.\n")
 
 
 if __name__ == "__main__":
